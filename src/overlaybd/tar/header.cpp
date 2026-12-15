@@ -78,6 +78,9 @@ char *clean_name(char *name) {
 }
 
 std::string remove_last_slash(const std::string_view &path) {
+    // the root is all slash, stripping it would leave an empty path
+    if (path == "/")
+        return std::string(path);
     if (path.back() == '/')
         return std::string(path.substr(0, path.size() - 1));
     else
@@ -103,9 +106,10 @@ char *TarCore::get_pathname() {
      * dumps) use the POSIX prefix field for many other things, such as
      * mtime and ctime. New-style GNU headers don't, but also don't use the
      * POSIX prefix field. Thus, only honor the prefix field if the archive
-     * is actually a POSIX archive. This is the same logic as GNU tar uses.
+     * is actually a POSIX archive: full 6-byte magic "ustar\0", the same
+     * check GNU tar's decode_header() uses.
      */
-    if (strncmp(header.magic, TMAGIC, TMAGLEN - 1) != 0 || header.prefix[0] == '\0') {
+    if (memcmp(header.magic, TMAGIC, TMAGLEN) != 0 || header.prefix[0] == '\0') {
         snprintf(th_pathname, MAXPATHLEN, "%.100s", header.name);
     } else {
         snprintf(th_pathname, MAXPATHLEN, "%.155s/%.100s", header.prefix, header.name);
@@ -115,11 +119,14 @@ char *TarCore::get_pathname() {
     return clean_name(th_pathname);
 }
 
+// Returns the entry's link target exactly as the archive records it. A symlink
+// target is opaque data to the filesystem, so it must not be rewritten; a
+// hardlink target names another entry and is cleaned by its caller.
 char *TarCore::get_linkname() {
     if (pax && pax->linkpath)
-        return clean_name(pax->linkpath);
+        return pax->linkpath;
     if (header.gnu_longlink)
-        return clean_name(header.gnu_longlink);
+        return header.gnu_longlink;
 
     if (th_linkname == nullptr) {
         th_linkname = (char *)malloc(MAXPATHLEN * sizeof(char));
@@ -128,7 +135,7 @@ char *TarCore::get_linkname() {
     }
 
     snprintf(th_linkname, MAXPATHLEN, "%.100s", header.linkname);
-    return clean_name(th_linkname);
+    return th_linkname;
 }
 
 size_t TarCore::get_size() {
@@ -157,7 +164,7 @@ int TarCore::read_header_internal(photon::fs::IFile *dump) {
 
         /* verify magic and version */
         if (BIT_ISSET(options, TAR_CHECK_MAGIC) &&
-            strncmp(header.magic, TMAGIC, TMAGLEN - 1) != 0) {
+            memcmp(header.magic, TMAGIC, TMAGLEN) != 0) {
             LOG_ERROR("failed check magic");
             return -2;
         }

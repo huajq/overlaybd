@@ -19,12 +19,24 @@
 #include <vector>
 #include <set>
 #include <algorithm>
+#include <atomic>
 #include <memory>
+#include <stdexcept>
 #include <photon/common/alog.h>
 #include <photon/fs/filesystem.h>
 #include <photon/common/utility.h>
 #ifdef __x86_64__
 #include <immintrin.h>
+#endif
+#ifdef __aarch64__
+#include <arm_neon.h>
+#include <sys/auxv.h>
+#endif
+// arm_sve.h is only usable when the toolchain probe in lsmt/CMakeLists.txt
+// passed (per-block SVE support verified for gcc >= 10.3). Included here at
+// namespace scope; the pragma region further below holds the SVE kernels.
+#if defined(__aarch64__) && defined(OVERLAYBD_ENABLE_SVE)
+#include <arm_sve.h>
 #endif
 using namespace std;
 
@@ -67,6 +79,24 @@ bool is_avx512f_supported() {
 #endif
 }
 
+#if defined(__aarch64__)
+// Runtime capability ladder on aarch64: SVE2 / SVE1 / NEON / scalar.
+// HWCAP_SVE gates the SVE code path; HWCAP2_SVE2 only refines tier
+// reporting -- this kernel uses no SVE2-only instructions, and SVE1 code
+// is a strict architectural subset of SVE2.
+bool sve_supported() {
+    return getauxval(AT_HWCAP) & (1UL << 22); // HWCAP_SVE
+}
+
+bool sve2_supported() {
+#ifdef AT_HWCAP2
+    return getauxval(AT_HWCAP2) & (1UL << 1); // HWCAP2_SVE2
+#else
+    return false;
+#endif
+}
+#endif // __aarch64__
+
 const static uint32_t KEYS_PER_NODE_64 = 8;
 const static uint32_t MAX_LEVEL_64 = 10;
 static constexpr uint32_t NODES_PER_LEVEL_64[MAX_LEVEL_64] = {8, 72, 648, 5832, 52488, 472392, 4251528, 38263752, 344373768, 3099363912};
@@ -93,6 +123,128 @@ struct DefaultInnerSearch {
         return __builtin_popcount(mask);
     }
 };
+
+#ifdef __aarch64__
+// AdvSIMD (NEON) inner search: counts keys <= x among the node's keys,
+// semantics identical to DefaultInnerSearch. NEON is architecturally
+// mandatory on aarch64, so this tier needs no runtime capability check.
+template<typename KeyType> struct NeonInnerSearchImpl;
+
+template<> struct NeonInnerSearchImpl<uint32_t> {
+    static uint32_t inner_search(const uint32_t *base, uint32_t x) {
+        uint32x4_t vx = vdupq_n_u32(x);
+        uint32_t c = 0;
+        c += vaddvq_u32(vshrq_n_u32(vcleq_u32(vld1q_u32(base), vx), 31));
+        c += vaddvq_u32(vshrq_n_u32(vcleq_u32(vld1q_u32(base + 4), vx), 31));
+        c += vaddvq_u32(vshrq_n_u32(vcleq_u32(vld1q_u32(base + 8), vx), 31));
+        c += vaddvq_u32(vshrq_n_u32(vcleq_u32(vld1q_u32(base + 12), vx), 31));
+        return c;
+    }
+};
+
+template<> struct NeonInnerSearchImpl<uint64_t> {
+    static uint32_t inner_search(const uint64_t *base, uint64_t x) {
+        uint64x2_t vx = vdupq_n_u64(x);
+        uint64_t c = 0;
+        c += vaddvq_u64(vshrq_n_u64(vcleq_u64(vld1q_u64(base), vx), 63));
+        c += vaddvq_u64(vshrq_n_u64(vcleq_u64(vld1q_u64(base + 2), vx), 63));
+        c += vaddvq_u64(vshrq_n_u64(vcleq_u64(vld1q_u64(base + 4), vx), 63));
+        c += vaddvq_u64(vshrq_n_u64(vcleq_u64(vld1q_u64(base + 6), vx), 63));
+        return (uint32_t)c;
+    }
+};
+
+template<typename KeyType>
+struct NeonInnerSearch {
+    static uint32_t inner_search(const KeyType *base, KeyType x) {
+        return NeonInnerSearchImpl<KeyType>::inner_search(base, x);
+    }
+};
+
+// C-linkage bridges so the test binary (test/inner_search_test.cpp) can
+// exercise the NEON kernels directly, mirroring the SVE TU's interface.
+extern "C" uint32_t lsmt_neon_inner_search_u32(const uint32_t *base, uint32_t x) {
+    return NeonInnerSearch<uint32_t>::inner_search(base, x);
+}
+extern "C" uint32_t lsmt_neon_inner_search_u64(const uint64_t *base, uint64_t x) {
+    return NeonInnerSearch<uint64_t>::inner_search(base, x);
+}
+#endif // __aarch64__
+
+#if defined(__aarch64__) && defined(OVERLAYBD_ENABLE_SVE)
+// SVE1 inner search, compiled in-place: the pragma below scopes
+// -march=armv8.2-a+sve to this region only. Everything defined between
+// push_options/pop_options is compiled for SVE.
+
+// OVERLAYBD_ENABLE_SVE comes from the toolchain probe in lsmt/CMakeLists.txt,
+// which compiles this exact pragma+intrinsics shape with the build's own compiler:
+// toolchains without SVE support (gcc <= 9 / devtoolset-7: no arm_sve.h, or no +sve
+// feature modifier at all) fail the probe, never see this block, and keep
+// building with the NEON tier only.
+
+// armv8.2-a is the minimal architecture baseline that can carry the
+// +sve extension -- a permission floor for code generation, not a
+// per-generation target: SVE hardware is at least ARMv8.2-A, newer
+// generations run this same binary unchanged, and runtime dispatch
+// (HWCAP_SVE, see sve_supported()) decides whether this path is taken at
+// all. SVE1 code is a strict architectural subset of SVE2, so the same
+// code serves SVE1 and SVE2-capable hardware. Never widen this region to
+// +sve2 -- hardware without SVE2 would fault with SIGILL on SVE2
+// instructions.
+#pragma GCC push_options
+#pragma GCC target("arch=armv8.2-a+sve")
+
+extern "C" uint32_t lsmt_sve_inner_search_u32(const uint32_t *base, uint32_t x) {
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < 16;) {
+        svbool_t pg = svwhilelt_b32((uint64_t)i, (uint64_t)16);
+        svuint32_t d = svld1_u32(pg, base + i);
+        svbool_t c = svcmple_u32(pg, d, svdup_u32(x));
+        cnt += (uint32_t)svcntp_b32(pg, c);
+        i += svcntw();
+    }
+    return cnt;
+}
+
+extern "C" uint32_t lsmt_sve_inner_search_u64(const uint64_t *base, uint64_t x) {
+    uint32_t cnt = 0;
+    for (uint32_t i = 0; i < 8;) {
+        svbool_t pg = svwhilelt_b64((uint64_t)i, (uint64_t)8);
+        svuint64_t d = svld1_u64(pg, base + i);
+        svbool_t c = svcmple_u64(pg, d, svdup_u64(x));
+        cnt += (uint32_t)svcntp_b64(pg, c);
+        i += svcntd();
+    }
+    return cnt;
+}
+
+extern "C" uint32_t lsmt_sve_vl_bytes() {
+    return svcntb();
+}
+
+#pragma GCC pop_options
+
+template<typename KeyType> struct SveInnerSearchImpl;
+
+template<> struct SveInnerSearchImpl<uint32_t> {
+    static uint32_t inner_search(const uint32_t *base, uint32_t x) {
+        return lsmt_sve_inner_search_u32(base, x);
+    }
+};
+
+template<> struct SveInnerSearchImpl<uint64_t> {
+    static uint32_t inner_search(const uint64_t *base, uint64_t x) {
+        return lsmt_sve_inner_search_u64(base, x);
+    }
+};
+
+template<typename KeyType>
+struct SveInnerSearch {
+    static uint32_t inner_search(const KeyType *base, KeyType x) {
+        return SveInnerSearchImpl<KeyType>::inner_search(base, x);
+    }
+};
+#endif // __aarch64__ && OVERLAYBD_ENABLE_SVE
 
 #ifdef __x86_64__
 template<typename KeyType>
@@ -345,6 +497,9 @@ public:
     size_t lookup(Segment s, SegmentMapping *pm, size_t n) const override {
         if (s.length == 0)
             return 0;
+        // an offset beyond KeyType is beyond all the mappings
+        if (s.offset >= static_cast<KeyType>(-1))
+            return 0;
 
         auto lb = this->pbegin + this->lbpt->template search<SearchPolicy<KeyType>>(static_cast<KeyType>(s.offset));
         if (lb->end() <= s.offset)
@@ -358,6 +513,15 @@ public:
 
 template<typename KeyType>
 using IndexLBPTAcc = IndexLBPT<KeyType, Avx512InnerSearch>;
+
+#ifdef __aarch64__
+template<typename KeyType>
+using IndexLBPTNeon = IndexLBPT<KeyType, NeonInnerSearch>;
+#if defined(OVERLAYBD_ENABLE_SVE)
+template<typename KeyType>
+using IndexLBPTSve = IndexLBPT<KeyType, SveInnerSearch>;
+#endif
+#endif
 
 template <typename KeyType>
 static inline Index* new_index_with_lineriazed_bptree(vector<SegmentMapping> &&m, uint64_t vsize = 0) {
@@ -374,6 +538,17 @@ static inline Index* new_index_with_lineriazed_bptree(vector<SegmentMapping> &&m
         LOG_INFO("using accelerated search for linearized b+tree");
         return new IndexLBPTAcc<KeyType>(std::move(m), vsize, tree);
     }
+#if defined(__aarch64__) && defined(OVERLAYBD_ENABLE_SVE)
+    if (sve_supported()) {
+        LOG_INFO("using SVE search for linearized b+tree, tier=",
+                 sve2_supported() ? "SVE2" : "SVE1", ", vl_bytes=", lsmt_sve_vl_bytes());
+        return new IndexLBPTSve<KeyType>(std::move(m), vsize, tree);
+    }
+#endif
+#ifdef __aarch64__
+    LOG_INFO("using NEON search for linearized b+tree, tier=NEON");
+    return new IndexLBPTNeon<KeyType>(std::move(m), vsize, tree);
+#endif
     return new IndexLBPT<KeyType>(std::move(m), vsize, tree);
 }
 
@@ -463,16 +638,17 @@ public:
     typedef set<SegmentMapping>::iterator iterator;
 
     struct block_usage {
-        uint64_t m_alloc = 0;
+        // updated under the RW lock, read lock-free by block_count()
+        atomic<uint64_t> m_alloc{0};
         inline void operator-=(const SegmentMapping &m) {
             if (m.zeroed)
                 return;
-            m_alloc = m_alloc - m.length;
+            m_alloc.fetch_sub(m.length, memory_order_relaxed);
         }
         inline void operator+=(const SegmentMapping &m) {
             if (m.zeroed)
                 return;
-            m_alloc = m_alloc + m.length;
+            m_alloc.fetch_add(m.length, memory_order_relaxed);
         }
     } alloc_blk;
 
@@ -565,6 +741,13 @@ public:
         return m;
     }
 
+    // Index0::mapping always holds the writable layer's own mappings, even for
+    // ComboIndex, whose lookup() is the merged view of all the layers.
+    virtual size_t lookup_writable_layer(Segment s, /* OUT */ SegmentMapping *pm,
+                                         size_t n) const override {
+        return Index0::lookup(s, pm, n);
+    }
+
     // dump the the whole index as an array
     virtual SegmentMapping *dump(size_t alignment = 0) const override {
         auto size = mapping.size();
@@ -587,7 +770,7 @@ public:
     }
 
     virtual uint64_t block_count() const override {
-        return alloc_blk.m_alloc;
+        return alloc_blk.m_alloc.load(memory_order_relaxed);
     }
 
     // returns the first and last mapping in the index
@@ -622,9 +805,9 @@ public:
     UNIMPLEMENTED(int commit_index0() override);
 };
 
-static void merge_indexes(uint8_t level, vector<SegmentMapping> &mapping, const Index **pindexes,
-                          std::size_t n, uint64_t begin, uint64_t end, bool change_tag = true,
-                          size_t max_level = 0);
+static bool merge_indexes_catch(uint8_t level, vector<SegmentMapping> &mapping,
+                                const Index **pindexes, std::size_t n, uint64_t begin,
+                                uint64_t end, bool change_tag = true, size_t max_level = 0);
 
 class ComboIndex : public Index0 {
 public:
@@ -740,7 +923,8 @@ public:
     virtual Index *rebuild_backing_index(Index *highlevel_idx, size_t max_level) {
         vector<SegmentMapping> mappings;
         const Index *indexes[2] = {highlevel_idx, const_cast<Index *>(m_backing_index)};
-        merge_indexes(0, mappings, indexes, 2, 0, UINT64_MAX, false, max_level);
+        if (!merge_indexes_catch(0, mappings, indexes, 2, 0, UINT64_MAX, false, max_level))
+            return nullptr;
         return new Index(std::move(mappings));
     }
 
@@ -753,32 +937,62 @@ public:
             return ro_idx0;
         }
         const Index *indexes[2] = {ro_idx0, const_cast<Index *>(m_backing_index)};
-        merge_indexes(0, mappings, indexes, 2, 0, UINT64_MAX, false, 2);
+        if (!merge_indexes_catch(0, mappings, indexes, 2, 0, UINT64_MAX, false, 2)) {
+            delete ro_idx0;
+            return nullptr;
+        }
         delete ro_idx0;
         return new Index(std::move(mappings));
     }
 
-    virtual int commit_index0() override {
-        // Merge index0 (mapping) and backing_index
-        m_backing_index->increase_tag(1);
-        auto merged_index = create_memory_index0(m_backing_index->buffer(), m_backing_index->size(), 0, UINT64_MAX);
-        vector<SegmentMapping> dumped;
-        dumped.assign(mapping.begin(), mapping.end());
-        auto idx_size = compress_raw_index(&dumped[0], dumped.size());
-        // for (auto it : mapping) {
-        for (size_t i = 0; i < idx_size; i++) {
-            auto p = dumped[i];
-            p.tag = 0;
-            merged_index->insert(p);
+    virtual IMemoryIndex *prepare_commit(int tag_shift) const override {
+        if (m_backing_index == nullptr) {
+            LOG_ERROR_RETURN(EINVAL, nullptr, "combo index without backing index can NOT be committed");
         }
+        vector<SegmentMapping> shifted;
+        shifted.reserve(m_backing_index->size() + mapping.size());
+        for (auto m : ptr_array((SegmentMapping *)m_backing_index->buffer(),
+                                m_backing_index->size())) {
+            m.tag += tag_shift;
+            shifted.push_back(m);
+        }
+        unique_ptr<IMemoryIndex0> merged(
+            create_memory_index0(shifted.data(), shifted.size(), 0, UINT64_MAX));
+        if (!merged) {
+            LOG_ERROR_RETURN(0, nullptr, "create merged index failed.");
+        }
+        if (!mapping.empty()) { // the writable mappings belong to the layer being sealed
+            vector<SegmentMapping> dumped(mapping.begin(), mapping.end());
+            auto idx_size = compress_raw_index(dumped.data(), dumped.size());
+            for (size_t i = 0; i < idx_size; i++) {
+                auto p = dumped[i];
+                p.tag = 0;
+                merged->insert(p);
+            }
+        }
+        auto rst = merged->make_read_only_index();
+        if (!rst) {
+            LOG_ERROR_RETURN(0, nullptr, "make read only index failed.");
+        }
+        return rst;
+    }
+
+    virtual void apply_commit(IMemoryIndex *prepared) override {
+        if (prepared == nullptr)
+            return;
         if(m_ownership) { // !!!
             safe_delete(m_backing_index);
         }
-        m_backing_index = (Index*)(merged_index->make_read_only_index()); // set ownership=false
-        safe_delete(merged_index);
-        LOG_INFO("rebuild backing index done. {count: `}", m_backing_index->size());
-        // Clear original index0
+        m_backing_index = (Index *)prepared;
         mapping.clear();
+        LOG_INFO("rebuild backing index done. {count: `}", m_backing_index->size());
+    }
+
+    virtual int commit_index0() override {
+        auto prepared = prepare_commit(1);
+        if (prepared == nullptr)
+            LOG_ERROR_RETURN(0, -1, "prepare backing index failed.");
+        apply_commit(prepared);
         return 0;
     }
 
@@ -861,12 +1075,18 @@ static void merge_indexes(uint8_t level, vector<SegmentMapping> &mapping, const 
     for (auto it = pi0->lower_bound(begin); it != pi0->end() && it->offset < end; ++it) {
         if (it->offset > begin) {
             if (change_tag)
-                merge_indexes(level + 1, mapping, pindexes + 1, n - 1, begin, it->offset);
+                merge_indexes(level + 1, mapping, pindexes + 1, n - 1, begin, it->offset, true, 0);
             else {
                 int k = (n <= 1 ? 0 : 1);
                 merge_indexes(level + 1, mapping, pindexes + k, 0, begin, it->offset, false,
                               max_level - 1);
             }
+        }
+
+        if (mapping.size() >= MAX_LSMT_INDEX_SIZE) {
+            LOG_ERROR("Merged LSMT index size ` exceeds maximum `", mapping.size() + 1,
+                      MAX_LSMT_INDEX_SIZE);
+            throw std::length_error("Merged LSMT index size exceeds maximum");
         }
 
         mapping.push_back(*it);
@@ -875,20 +1095,34 @@ static void merge_indexes(uint8_t level, vector<SegmentMapping> &mapping, const 
         }
         begin = it->end();
     }
+
     if (begin < end) {
         if (change_tag)
-            merge_indexes(level + 1, mapping, pindexes + 1, n - 1, begin, end);
+            merge_indexes(level + 1, mapping, pindexes + 1, n - 1, begin, end, true, 0);
         else {
             int k = (n <= 1 ? 0 : 1);
-            merge_indexes(level + 1, mapping, pindexes + k, 0, begin, end, false, max_level - 1);
+            merge_indexes(level + 1, mapping, pindexes + k, 0, begin, end, false,
+                          max_level - 1);
         }
     }
+
     if (mapping.size() > size0) {
         if (mapping[size0].offset < begin0)
             mapping[size0].forward_offset_to(begin0);
         if (mapping.back().end() > end)
             mapping.back().backward_end_to(end);
     }
+}
+
+static bool merge_indexes_catch(uint8_t level, vector<SegmentMapping> &mapping,
+                                const Index **pindexes, size_t n, uint64_t begin, uint64_t end,
+                                bool change_tag, size_t max_level) {
+    try {
+        merge_indexes(level, mapping, pindexes, n, begin, end, change_tag, max_level);
+    } catch (const std::length_error &) {
+        return false;
+    }
+    return true;
 }
 
 IComboIndex *create_combo_index(IMemoryIndex0 *index0, const IMemoryIndex *index,
@@ -952,9 +1186,12 @@ IMemoryIndex *merge_memory_indexes(const IMemoryIndex **pindexes, size_t n) {
     vector<SegmentMapping> mapping;
     auto pi = (const Index **)pindexes;
     mapping.reserve(pi[0]->size());
-    merge_indexes(0, mapping, pi, n, 0, UINT64_MAX);
+    if (!merge_indexes_catch(0, mapping, pi, n, 0, UINT64_MAX))
+        return nullptr;
 
-    if (pindexes[0]->vsize() < static_cast<uint64_t>(UINT32_MAX) * ALIGNMENT
+    // 32-bit keys require all the mappings to fit in them
+    bool fits32 = mapping.empty() || mapping.back().end() < UINT32_MAX;
+    if (fits32 && pindexes[0]->vsize() < static_cast<uint64_t>(UINT32_MAX) * ALIGNMENT
         && mapping.size() < NODES_PER_LEVEL_32[MAX_LEVEL_32-1]) {
         return new_index_with_lineriazed_bptree<uint32_t>(std::move(mapping), pindexes[0]->vsize());
     }

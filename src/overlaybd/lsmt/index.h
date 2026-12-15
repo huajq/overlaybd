@@ -26,9 +26,12 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
 #include <inttypes.h>
 #include <cstddef>
 #include <assert.h>
+#include <errno.h>
 #include <sys/types.h>
 
 namespace LSMT {
+static const uint64_t MAX_LSMT_RO_INDEX_SIZE = 1000000;
+static const uint64_t MAX_LSMT_INDEX_SIZE = 128000000;
 struct Segment {          
     uint64_t offset : 50;
     uint32_t length : 14;
@@ -152,11 +155,28 @@ public:
     virtual int front_index(const IMemoryIndex0 *fi) = 0;
     virtual const IMemoryIndex0 *front_index() const = 0;
 
+    // the same as lookup(), except that only the mappings of the writable (front)
+    // layer are looked up, the backing (lower) layers are ignored.
+    virtual size_t lookup_writable_layer(Segment s, /* OUT */ SegmentMapping *pm,
+                                         size_t n) const = 0;
+
     // dump index0 which needs to compact
     // and then clear the original index0.
     // virtual IMemoryIndex0* gc_index() = 0;
     virtual IMemoryIndex *load_range_index(int, int) const = 0;
     
+    // build the backing index that commit_index0() would produce, shifting tags by
+    // `tag_shift`, without modifying this index; the caller owns the result
+    virtual IMemoryIndex *prepare_commit(int tag_shift) const {
+        errno = ENOSYS;
+        return nullptr;
+    }
+
+    // install the index of prepare_commit(), drop the writable mappings
+    virtual void apply_commit(IMemoryIndex *prepared) {
+        delete prepared;
+    }
+
     // commit index0 (upper index) to backing index (lower index)
     // rebuild backing index before async-compact.
     // merge the image's backing_index and gc_idx( dump from original index0 ) for pread()

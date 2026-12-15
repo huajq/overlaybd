@@ -25,11 +25,11 @@
 #include <photon/net/curl.h>
 #include <photon/net/http/url.h>
 #include <photon/net/socket.h>
+#include <photon/net/utils.h>
 #include <photon/thread/thread.h>
-#include "overlaybd/cache/cache.h"
+#include <photon/fs/cache/cache.h>
 #include "overlaybd/registryfs/registryfs.h"
 #include "overlaybd/zfile/zfile.h"
-#include "overlaybd/base64.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -46,20 +46,17 @@ struct ImageRef {
     std::vector<std::string> seg; // cr: seg_0, ns: seg_1, repo: seg_2, seg_3,...
 };
 
-bool create_dir(const char *dirname) {
+bool create_dir(const std::string &dirname) {
     auto lfs = new_localfs_adaptor();
     if (lfs == nullptr) {
         LOG_ERRNO_RETURN(0, false, "new localfs_adaptor failed");
     }
     DEFER(delete lfs);
-    if (lfs->access(dirname, 0) == 0) {
-        return true;
+
+    if (photon::fs::mkdir_recursive(dirname+"/", lfs, 0755)) {
+        LOG_ERRNO_RETURN(0, false, "failed to create dir `", dirname);
     }
-    if (lfs->mkdir(dirname, 0644) == 0) {
-        LOG_INFO("dir ` doesn't exist. create succ.", dirname);
-        return true;
-    }
-    LOG_ERRNO_RETURN(0, false, "dir ` doesn't exist. create failed.", dirname);
+    return true;
 }
 
 int parse_blob_url(const std::string &url, struct ImageRef &ref) {
@@ -111,7 +108,11 @@ int parse_auths(const ConfigUtils::Document &auths, const std::string &remote_pa
             continue;
 
         if (iter.value.HasMember("auth")) {
-            auto token = base64_decode(iter.value["auth"].GetString());
+            std::string token;
+            if (!photon::net::Base64Decode(iter.value["auth"].GetString(), token)) {
+                LOG_ERROR("invalid base64 auth for: `", addr);
+                continue;
+            }
             auto p = token.find(":");
             if (p == std::string::npos) {
                 LOG_ERROR("invalid base64 auth, no ':' found: `", token);
@@ -255,7 +256,7 @@ int ImageService::read_global_config_and_set() {
         LOG_ERROR_RETURN(0, -1, "error parse global config json: `", m_config_path);
     }
     uint32_t ioengine = global_conf.ioEngine();
-    if (ioengine > 2) {
+    if (ioengine > ImageConfigNS::IOENGINE_IOURING_DIRECT) {
         LOG_ERROR_RETURN(0, -1, "unknown io_engine: `", ioengine);
     }
 
@@ -458,10 +459,6 @@ int ImageService::init() {
             global_fs.srcfs = global_fs.underlay_registryfs;
         }
 
-        if (global_conf.enableThread() == true && cache_type == "file") {
-            LOG_ERROR_RETURN(0, -1, "multi-thread has not been valid for file cache");
-        }
-
         global_fs.io_alloc = new IOAlloc;
 
         if (cache_type == "file") {
@@ -471,7 +468,7 @@ int ImageService::init() {
                 LOG_ERROR_RETURN(0, -1, "new_localfs_adaptor for ` failed", cache_dir.c_str());
             }
             // file cache will delete its src_fs automatically when destructed
-            global_fs.cached_fs = FileSystem::new_full_file_cached_fs(
+            global_fs.cached_fs = photon::fs::new_full_file_cached_fs(
                 global_fs.srcfs, registry_cache_fs, refill_size, cache_size_GB, 10000000,
                 (uint64_t)1048576 * 1024, global_fs.io_alloc, 0, {nullptr, &cache_fn_trans_sha256});
 
@@ -501,10 +498,12 @@ int ImageService::init() {
             }
             global_fs.media_file = media_file;
 
-            global_fs.cached_fs = FileSystem::new_ocf_cached_fs(global_fs.srcfs, namespace_fs, block_size, refill_size,
-                                                                media_file, reload_media, global_fs.io_alloc);
+            global_fs.cached_fs = photon::fs::new_ocf_cached_fs(
+                global_fs.srcfs, namespace_fs, block_size, refill_size, media_file, reload_media,
+                global_fs.io_alloc);
         } else if (cache_type == "download") {
-            global_fs.cached_fs = FileSystem::new_download_cached_fs(global_fs.srcfs, 4096, refill_size, global_fs.io_alloc);
+            global_fs.cached_fs = photon::fs::new_persistent_cached_fs(
+                global_fs.srcfs, 4096, refill_size, global_fs.io_alloc);
         } else {
             LOG_ERROR_RETURN(0, -1, "cache type invalid");
         }
@@ -578,10 +577,22 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
     if (!cfg.ParseJSON(config_path)) {
         LOG_ERROR_RETURN(0, nullptr, "error parse image config");
     }
+    if (!cfg.IsObject()) {
+        LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
+    }
 
-    if (!cfg.HasMember("download") && !defaultDlCfg.IsNull() &&
+    if (!cfg.HasMember("download") && defaultDlCfg.IsObject() &&
         defaultDlCfg.HasMember("download")) {
         cfg.AddMember("download", defaultDlCfg["download"], cfg.GetAllocator());
+    }
+
+    if (!cfg.is_valid()) {
+        if (cfg.HasMember("resultFile") && cfg["resultFile"].IsString()) {
+            std::string resFile = cfg["resultFile"].GetString();
+            std::string data = "failed:invalid image config";
+            set_result_file(resFile, data);
+        }
+        LOG_ERROR_RETURN(EINVAL, nullptr, "invalid image config: `", config_path);
     }
 
     if (enable_acceleration()) {
@@ -592,11 +603,14 @@ ImageFile *ImageService::create_image_file(const char *config_path, const std::s
     }
 
     auto resFile = cfg.resultFile();
+    errno = 0;
     ImageFile *ret = new ImageFile(cfg, *this, dev_id, config_path);
     if (ret->m_status <= 0) {
+        int saved_errno = errno;
         std::string data = "failed:" + ret->m_exception;
         set_result_file(resFile, data);
         delete ret;
+        errno = saved_errno;
         return NULL;
     }
     std::string data = "success";
@@ -640,7 +654,7 @@ ImageService::~ImageService() {
     delete global_fs.io_alloc;
     delete exporter;
     stop_api_server(api_server);
-    
+
     LOG_INFO("image service is fully stopped");
 }
 

@@ -50,6 +50,11 @@ add_test(
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test
 )
 
+add_test(
+    NAME binary_trace_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test --gtest_filter=BinaryTraceTest.*
+)
+
 if (NOT ORIGIN_EXT2FS)
     set_source_files_properties(
         ${E2FS_RESIZE_DIR}/resize2fs.o
@@ -67,6 +72,7 @@ if (NOT ORIGIN_EXT2FS)
         ${E2FS_INCLUDE_DIRS}
         ${E2FS_RESIZE_DIR}
     )
+    target_compile_definitions(resize_test PRIVATE PHOTON_ENABLE_RESIZE)
     target_link_libraries(resize_test gtest pthread photon_static ${E2FS_LIBRARIES})
     add_dependencies(resize_test libext2fs_build)
     add_test(

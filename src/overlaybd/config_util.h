@@ -22,6 +22,7 @@
 #include <rapidjson/pointer.h>
 #include <rapidjson/prettywriter.h>
 
+#include <initializer_list>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -115,6 +116,46 @@ struct is_vector<
            T, std::vector<typename T::value_type, typename T::allocator_type>>::value>::type> {
     static bool const value = true;
 };
+
+enum class FieldType { String, Uint64, Uint, Int, Bool };
+
+struct FieldSpec {
+    const char *name;
+    FieldType type;
+};
+
+// the accessors below call RapidJSON getters without a type check, so a mistyped
+// member has to be rejected before it is read
+inline bool HasValidFields(Value &obj, std::initializer_list<FieldSpec> fields) {
+    if (!obj.IsObject())
+        return false;
+    for (auto &f : fields) {
+        if (!obj.HasMember(f.name))
+            continue;
+        auto &v = obj[f.name];
+        bool ok = false;
+        switch (f.type) {
+        case FieldType::String:
+            ok = v.IsString();
+            break;
+        case FieldType::Uint64:
+            ok = v.IsUint64();
+            break;
+        case FieldType::Uint:
+            ok = v.IsUint();
+            break;
+        case FieldType::Int:
+            ok = v.IsInt();
+            break;
+        case FieldType::Bool:
+            ok = v.IsBool();
+            break;
+        }
+        if (!ok)
+            return false;
+    }
+    return true;
+}
 
 template <typename T, size_t N>
 T GetResult(Document *j, const char (&path)[N], const T &default_value) {

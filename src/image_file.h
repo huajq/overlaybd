@@ -38,6 +38,9 @@
 
 static std::string COMMIT_FILE_NAME = "overlaybd.commit";
 static std::string SEALED_FILE_NAME = "overlaybd.sealed";
+static std::string LEGACY_COMMIT_FILE_NAME = ".commit";
+
+struct UpperCreateOpts;
 
 class ImageFile : public photon::fs::ForwardFile {
 public:
@@ -74,18 +77,30 @@ public:
 
     int fstat(struct stat *buf) override {
         int ret = m_file->fstat(buf);
-        block_size = buf->st_blksize;
-        size = buf->st_size;
+        if (ret != 0)
+            return ret;
+        block_size = conf.block4k() ? 4096 : buf->st_blksize;
         if (block_size == 0)
             block_size = 512;
+        size = buf->st_size;
         num_lbas = size / block_size;
-        return ret;
+        buf->st_blksize = block_size;
+        return 0;
+    }
+
+    ssize_t pread(void *buf, size_t count, off_t offset) override {
+        return m_file->pread(buf, count, offset);
+    }
+
+    ssize_t pwrite(const void *buf, size_t count, off_t offset) override {
+        if (read_only)
+            LOG_ERROR_RETURN(EROFS, -1, "writing read only file");
+        return m_file->pwrite(buf, count, offset);
     }
 
     ssize_t pwritev(const struct iovec *iov, int iovcnt, off_t offset) override {
-        if (read_only) {
+        if (read_only)
             LOG_ERROR_RETURN(EROFS, -1, "writing read only file");
-        }
         return m_file->pwritev(iov, iovcnt, offset);
     }
 
@@ -93,8 +108,16 @@ public:
         return m_file->preadv(iov, iovcnt, offset);
     }
 
+    int fsync() override {
+        return m_file->fsync();
+    }
+
     int fdatasync() override {
         return m_file->fdatasync();
+    }
+
+    int sync_file_range(off_t offset, off_t nbytes, unsigned int flags) override {
+        return m_file->sync_file_range(offset, nbytes, flags);
     }
 
     int fallocate(int mode, off_t offset, off_t len) override {
@@ -140,7 +163,13 @@ private:
     int init_image_file();
     template<typename...Ts> void set_failed(const Ts&...xs);
     LSMT::IFileRO *open_lowers(std::vector<ImageConfigNS::LayerConfig> &, bool &);
-    LSMT::IFileRW *open_upper(ImageConfigNS::UpperConfig &);
+    LSMT::IFileRW *open_upper(ImageConfigNS::UpperConfig &,
+                              const UpperCreateOpts *create_opts = nullptr);
+
+    // discards an uncommitted snapshot, must run before any layer is opened
+    int recover_pending_snapshot();
+    // moves pointers only
+    void swap_snapshot_layers(LSMT::IFileRW *upper_file);
 
     IFile *open_localfile(ImageConfigNS::LayerConfig &layer, std::string &opened);
     IFile *__open_ro_file(const std::string &);
@@ -150,4 +179,7 @@ private:
 
     // size_t seek_data(off_t begin, off_t end);
     void start_bk_dl_thread();
+
+    // serializes the snapshots of the same device
+    photon::mutex m_snapshot_mtx;
 };
