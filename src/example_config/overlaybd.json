@@ -18,6 +18,8 @@
         "path": "/opt/overlaybd/cred.json"
     },
     "ioEngine": 0,
+    "workpoolSize": 8,
+    "ublkThreadPoolSize": 64,
     "download": {
         "enable": true,
         "delay": 600,

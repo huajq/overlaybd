@@ -25,6 +25,8 @@ IMemoryIndex -> IMemoryIndex0 -> IComboIndex -> Index0 ( set<SegmentMap> ) -> Co
 #pragma once
 #include <inttypes.h>
 #include <cstddef>
+#include <errno.h>
+#include <functional>
 #include <vector>
 #include <photon/fs/filesystem.h>
 #include <photon/fs/virtual-file.h>
@@ -55,6 +57,11 @@ public:
 
     virtual IFile *get_file(size_t file_idx) const = 0;
 
+    // make room for `n` more files, so that insert_file() allocates nothing later
+    virtual int reserve_files(size_t n) {
+        return 0;
+    }
+
     virtual int insert_file(IFile * file) = 0;
 
     virtual int clear_files() = 0;
@@ -83,16 +90,29 @@ struct CommitArgs {
 class IFileRW : public IFileRO {
 public:
     virtual IMemoryIndex0 *index() const override = 0;
-    const int Index_Group_Commit = 10;
-
+    static const int Index_Group_Commit = 10;
     static const int RemoteData = 11;
+    static const int Set_Data_File_Direct_IO = 13;
+    static const int GetRWType = 14;
+    static const int Set_Append_Only = 15;
 
     int set_index_group_commit(size_t buffer_size) {
         return this->ioctl(Index_Group_Commit, buffer_size);
     }
 
-    // update vsize for current rw layer
-    virtual int update_vsize(size_t vsize) = 0;
+    int set_data_file_direct_io(bool direct) {
+        return this->ioctl(Set_Data_File_Direct_IO, (int)direct);
+    }
+
+    int set_append_only(bool append_only) {
+        return this->ioctl(Set_Append_Only, (int)append_only);
+    }
+
+    // Resize the current rw layer, optionally resizing the filesystem on it.
+    virtual int resize(uint64_t target_size, bool resize_fs = false) {
+        errno = ENOSYS;
+        return -1;
+    }
 
     // commit the written content as a new file, without garbages
     // return 0 for success, -1 otherwise
@@ -111,6 +131,18 @@ public:
 
     // close_seal current RW layer (change it to RO layer) and re-stack with upper layer
     virtual int restack(IFileRW *upper) = 0;
+
+    // restack() with `commit` called under the write lock between the seal and the swap
+    virtual int restack(IFileRW *upper, const std::function<int()> &commit) {
+        errno = ENOSYS;
+        return -1;
+    }
+};
+
+enum class RWType : uint8_t {
+    Append,
+    Hybrid,
+    Sparse,
 };
 
 // create a new writable LSMT file constitued by a data file and an index file,
@@ -123,7 +155,7 @@ struct LayerInfo {
     UUID parent_uuid;
     UUID uuid;
     char *user_tag = nullptr; // a user provided string of message, 256B at most
-    bool sparse_rw = false;
+    RWType rw_type = RWType::Append;
     size_t len = 0; // len of user_tag; if it's 0, it will be detected with strlen()
     LayerInfo(photon::fs::IFile *_fdata = nullptr, photon::fs::IFile *_findex = nullptr)
         : fdata(_fdata), findex(_findex) {

@@ -7,8 +7,8 @@ ARG SOURCE_COMMIT=unknown
 ARG TARGETARCH
 ARG OCF_COMMIT=c2dd2259e47c2e5e72dc77f99d0150a5d05496d7
 ARG OCF_SOURCE_SHA256=b67a4cda8e940ab68b3f67995c04d1d6da1e3a8299dfef7136cd1a4626c61cf8
-ARG PHOTON_COMMIT=0178d14499d8639759a81e32ad58da5226df5e9b
-ARG PHOTON_SOURCE_SHA256=b5d4a1fad757df6808e83108b2b311d310807e54c06ab9eef7896a2ece2647b0
+ARG PHOTON_COMMIT=35060ef95c3c61ed0fd5e4b6c03b9ebadba1c145
+ARG PHOTON_SOURCE_SHA256=318af3fbc41d8b7923b58aff4dd7e8ee0f6e97618b74416be25361d592c8e624
 ARG E2FSPROGS_COMMIT=404deb95e6b0ed0ceb0148d289977e65bee7f8d0
 ARG E2FSPROGS_SOURCE_SHA256=2c3efbc3f98c6db52425fe4f5d04194c3f4abbb2676388617c57127c3d30a5a1
 ARG EROFS_UTILS_COMMIT=eec6f7a2755dfccc8f655aa37cf6f26db9164e60
@@ -70,9 +70,7 @@ RUN set -eu; \
     fetch_source ocf Open-CAS/ocf "$OCF_COMMIT" "$OCF_SOURCE_SHA256"; \
     fetch_source photon alibaba/PhotonLibOS "$PHOTON_COMMIT" "$PHOTON_SOURCE_SHA256"; \
     fetch_source e2fsprogs data-accelerator/e2fsprogs "$E2FSPROGS_COMMIT" "$E2FSPROGS_SOURCE_SHA256"; \
-    fetch_source erofs-utils erofs/erofs-utils "$EROFS_UTILS_COMMIT" "$EROFS_UTILS_SOURCE_SHA256"; \
-    mkdir -p source/src/overlaybd/cache/ocf_cache/ocf; \
-    cp -a ocf/. source/src/overlaybd/cache/ocf_cache/ocf/
+    fetch_source erofs-utils erofs/erofs-utils "$EROFS_UTILS_COMMIT" "$EROFS_UTILS_SOURCE_SHA256"
 
 COPY CMakeLists.txt LICENSE /work/source/
 COPY CMake /work/source/CMake
@@ -89,10 +87,13 @@ RUN cmake -S source -B build -G Ninja \
         -DBUILD_STREAM_CONVERTOR=OFF \
         -DFETCHCONTENT_FULLY_DISCONNECTED=ON \
         -DFETCHCONTENT_SOURCE_DIR_PHOTON=/work/photon \
+        -DFETCHCONTENT_SOURCE_DIR_OCF_LIB=/work/ocf \
         -DFETCHCONTENT_SOURCE_DIR_E2FSPROGS=/work/e2fsprogs \
         "-DFETCHCONTENT_SOURCE_DIR_EROFS-UTILS=/work/erofs-utils" \
         -DBUILD_STATIC_TOOLS=ON \
         -DBUILD_TCMU=OFF \
+        -DBUILD_UBLK_FRONTEND=OFF \
+        -DPHOTON_ENABLE_URING=OFF \
         -DBUILD_TESTING=OFF \
         -DENABLE_DSA=OFF \
         -DENABLE_ISAL=OFF \

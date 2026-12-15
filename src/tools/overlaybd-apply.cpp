@@ -16,7 +16,7 @@
 
 #include <photon/common/alog.h>
 #include <photon/fs/localfs.h>
-#include <photon/fs/subfs.h>
+#include <photon/fs/aligned-file.h>
 #include <photon/fs/virtual-file.h>
 #include <photon/fs/extfs/extfs.h>
 #include <photon/photon.h>
@@ -102,7 +102,7 @@ int main(int argc, char **argv) {
     CLI11_PARSE(app, argc, argv);
 
     set_log_output_level(verbose ? 0 : 1);
-    photon::init(photon::INIT_EVENT_DEFAULT, photon::INIT_IO_DEFAULT);
+    photon::init(photon_event_engine_from_config(config_path), photon::INIT_IO_DEFAULT);
     DEFER({photon::fini();});
 
     ImageService *imgservice = nullptr;
@@ -135,8 +135,10 @@ int main(int argc, char **argv) {
 
     bool gen_turboOCI = (gz_index_path != "" );
 
-    auto target = create_ext4fs(imgfile, mkfs, !gen_turboOCI, "/");
-    DEFER({ delete target; });
+    auto aligned_file = new_aligned_file_adaptor(imgfile, 4096, true, false);
+    DEFER(delete aligned_file);
+    auto target = create_ext4fs(aligned_file, mkfs, !gen_turboOCI);
+    DEFER(delete target);
 
     photon::fs::IFile* src_file = nullptr;
     SHA256File* checksum_file = nullptr;

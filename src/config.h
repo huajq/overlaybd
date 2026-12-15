@@ -21,6 +21,13 @@
 #include "overlaybd/config_util.h"
 
 namespace ImageConfigNS {
+const uint32_t IOENGINE_IOURING = 3;
+const uint32_t IOENGINE_IOURING_DIRECT = 4;
+
+inline bool is_iouring_ioengine(uint32_t ioengine) {
+    return ioengine == IOENGINE_IOURING || ioengine == IOENGINE_IOURING_DIRECT;
+}
+
 const int MAX_LAYER_CNT = 256;
 
 struct LayerConfig : public ConfigUtils::Config {
@@ -33,6 +40,16 @@ struct LayerConfig : public ConfigUtils::Config {
     APPCFG_PARA(digest, std::string, "");
     APPCFG_PARA(targetDigest, std::string, "");
     APPCFG_PARA(size, uint64_t, 0);
+
+    static bool is_valid(rapidjson::Value &v) {
+        using ConfigUtils::FieldType;
+        return ConfigUtils::HasValidFields(
+            v, {{"gzipIndex", FieldType::String},    {"file", FieldType::String},
+                {"targetFile", FieldType::String},  {"dir", FieldType::String},
+                {"digest", FieldType::String},      {"targetDigest", FieldType::String},
+                {"size", FieldType::Uint64}});
+    }
+    bool is_valid() { return is_valid(*this); }
 };
 
 struct UpperConfig : public ConfigUtils::Config {
@@ -42,6 +59,28 @@ struct UpperConfig : public ConfigUtils::Config {
     APPCFG_PARA(data, std::string, "");
     APPCFG_PARA(target, std::string, "");
     APPCFG_PARA(gzipIndex, std::string, "");
+    APPCFG_PARA(createIfMissing, bool, false);
+    APPCFG_PARA(vsize, uint64_t, 0);
+    APPCFG_PARA(rwType, std::string, "");
+
+    static bool is_valid(rapidjson::Value &v) {
+        using ConfigUtils::FieldType;
+        if (!ConfigUtils::HasValidFields(v, {{"index", FieldType::String},
+                                             {"data", FieldType::String},
+                                             {"target", FieldType::String},
+                                             {"gzipIndex", FieldType::String},
+                                             {"createIfMissing", FieldType::Bool},
+                                             {"vsize", FieldType::Uint64},
+                                             {"rwType", FieldType::String}}))
+            return false;
+        if (v.HasMember("createIfMissing") && v["createIfMissing"].GetBool()) {
+            if (!v.HasMember("data") || v["data"].GetStringLength() == 0 ||
+                !v.HasMember("index") || v["index"].GetStringLength() == 0)
+                return false;
+        }
+        return true;
+    }
+    bool is_valid() { return is_valid(*this); }
 };
 
 struct DownloadConfig : public ConfigUtils::Config {
@@ -53,6 +92,17 @@ struct DownloadConfig : public ConfigUtils::Config {
     APPCFG_PARA(maxMBps, int, 100);
     APPCFG_PARA(tryCnt, int, 5);
     APPCFG_PARA(blockSize, uint32_t, 262144);
+
+    static bool is_valid(rapidjson::Value &v) {
+        using ConfigUtils::FieldType;
+        return ConfigUtils::HasValidFields(v, {{"enable", FieldType::Bool},
+                                               {"delay", FieldType::Int},
+                                               {"delayExtra", FieldType::Int},
+                                               {"maxMBps", FieldType::Int},
+                                               {"tryCnt", FieldType::Int},
+                                               {"blockSize", FieldType::Uint}});
+    }
+    bool is_valid() { return is_valid(*this); }
 };
 
 struct ImageConfig : public ConfigUtils::Config {
@@ -65,6 +115,31 @@ struct ImageConfig : public ConfigUtils::Config {
     APPCFG_PARA(download, DownloadConfig);
     APPCFG_PARA(accelerationLayer, bool, false);
     APPCFG_PARA(recordTracePath, std::string, "");
+    APPCFG_PARA(block4k, bool, true);
+
+    static bool is_valid(rapidjson::Value &v) {
+        using ConfigUtils::FieldType;
+        if (!ConfigUtils::HasValidFields(v, {{"repoBlobUrl", FieldType::String},
+                                             {"resultFile", FieldType::String},
+                                             {"accelerationLayer", FieldType::Bool},
+                                             {"recordTracePath", FieldType::String},
+                                             {"block4k", FieldType::Bool}}))
+            return false;
+        if (v.HasMember("lowers")) {
+            auto &lowers = v["lowers"];
+            if (!lowers.IsArray())
+                return false;
+            for (auto &l : lowers.GetArray())
+                if (!LayerConfig::is_valid(l))
+                    return false;
+        }
+        if (v.HasMember("upper") && !UpperConfig::is_valid(v["upper"]))
+            return false;
+        if (v.HasMember("download") && !DownloadConfig::is_valid(v["download"]))
+            return false;
+        return true;
+    }
+    bool is_valid() { return is_valid(*this); }
 };
 
 struct P2PConfig : public ConfigUtils::Config {
@@ -153,7 +228,8 @@ struct GlobalConfig : public ConfigUtils::Config {
     APPCFG_PARA(logPath, std::string, "/var/log/overlaybd.log");
     APPCFG_PARA(download, DownloadConfig);
     APPCFG_PARA(enableAudit, bool, true);
-    APPCFG_PARA(enableThread, bool, false);
+    APPCFG_PARA(workpoolSize, uint32_t, 8);
+    APPCFG_PARA(ublkThreadPoolSize, uint32_t, 64);
     APPCFG_PARA(p2pConfig, P2PConfig);
     APPCFG_PARA(exporterConfig, ExporterConfig);
     APPCFG_PARA(auditPath, std::string, "/var/log/overlaybd-audit.log");
